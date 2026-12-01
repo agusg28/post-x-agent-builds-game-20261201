@@ -348,6 +348,12 @@ function resize(){
   cv.width=Math.round(W*DPR); cv.height=Math.round(H*DPR);
   ctx.setTransform(DPR,0,0,DPR,0,0);
   layout();
+  // Keep the orb on its logical lane: laneX moves with the viewport, but
+  // orbX/orbTX used to keep stale pixels, leaving the orb drawn a full
+  // lane off after a resize/rotation until the next lane move.
+  game.orbTX=laneX[game.lane];
+  game.orbX=game.orbTX;
+  game.trail.length=0;
 }
 let laneX=[0,0,0], laneGap=0, orbY=0, rowH=0;
 function layout(){
@@ -373,7 +379,8 @@ const game={
   particles:[], floats:[], trail:[],
   spawnQueue:[], // beat times for encore rows
   encore:false, encoreRows:0,
-  won:false, startAt:0, lastFrame:0,
+  won:false, encoreAt:null, // encoreAt: game-time when Encore starts (null = not pending)
+  startAt:0, lastFrame:0,
   reduceMotion:store.get('echoline_reduce_motion',false),
 };
 const LAYER_NAMES=['KICK','BASS','HAT','ARP','LEAD'];
@@ -388,11 +395,14 @@ function newRun(){
   game.track=generateTrack(game.seed, 0);
   game.rows=[]; game.beatIndex=0; game.beatTime=0; game.time=0;
   game.lane=1; game.orbX=laneX[1]; game.orbTX=laneX[1];
+  game.lastSwitch=-9; // reset: a stale value from the previous run would
+  // leave the near-miss window (time-lastSwitch<0.4) open for the whole
+  // new run and award free near-misses without any dodge.
   game.score=0; game.combo=0; game.bestCombo=0; game.mult=1;
   game.layers=1; game.maxLayers=1; game.notes=0; game.near=0; game.hits=0;
   game.invulnUntil=0; game.shake=0; game.zoom=1; game.zoomT=1; game.kickPulse=0;
   game.particles=[]; game.floats=[]; game.trail=[];
-  game.encore=false; game.encoreRows=0; game.won=false;
+  game.encore=false; game.encoreRows=0; game.won=false; game.encoreAt=null;
   game.startAt=performance.now();
   updateHUD();
 }
@@ -402,8 +412,12 @@ let schedTimer=null, nextSchedBeat=0, schedStartCtxTime=0;
 function startMusic(){
   AudioEngine.init(); AudioEngine.resume();
   if(!AudioEngine.ctx) return;
-  schedStartCtxTime=AudioEngine.ctx.currentTime+0.08;
+  // Resume the scheduler from the beat matching the current game clock.
+  // (Before: nextSchedBeat was always reset to 0, so every pause/resume
+  // replayed the music from beat 0 while gameplay continued mid-track.)
+  schedStartCtxTime=AudioEngine.ctx.currentTime+0.08-game.time;
   nextSchedBeat=0;
+  while(beatTimeOf(nextSchedBeat)<game.time) nextSchedBeat++;
   if(schedTimer) clearInterval(schedTimer);
   schedTimer=setInterval(scheduleMusic,25);
 }
@@ -639,8 +653,18 @@ function update(dt){
       game.score+=5000;
       showToast('TRACK CLEAR!',1500);
       AudioEngine.win();
-      setTimeout(()=>{ if(game.state==='playing'){ encoreStart(); } },1600);
+      // Game-time countdown, not a wall-clock setTimeout: pausing during
+      // this window used to swallow the Encore start forever (the timeout
+      // fired while paused and never retried). update() only runs while
+      // playing, so the countdown pauses with the game and always fires.
+      game.encoreAt=game.time+1.6;
     }
+  }
+
+  // pending Encore start (survives pause: game.time is frozen while paused)
+  if(game.won && !game.encore && game.encoreAt!==null && game.time>=game.encoreAt){
+    game.encoreAt=null;
+    encoreStart();
   }
 
   // orb tween + trail
