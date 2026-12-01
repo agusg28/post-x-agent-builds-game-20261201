@@ -99,7 +99,7 @@
     <h1 class="logo">ECHOLINE</h1>
     <div class="tagline">the music is built by <b>how you play</b></div>
     <div class="howto">
-      <div class="chip"><span class="ic">⬅️ ➡️</span>Move the orb<br><small>Arrow keys / A D / tap sides</small></div>
+      <div class="chip"><span class="ic">🕹️</span>Move the orb in 2D<br><small>Arrow keys / WASD / drag</small></div>
       <div class="chip"><span class="ic">◆</span>Grab the notes<br><small>Combo builds music layers</small></div>
       <div class="chip"><span class="ic">⬛</span>Dodge the blocks<br><small>Layers are your lives</small></div>
     </div>
@@ -177,6 +177,7 @@ const PATTERN={
   ENCORE_BPM: 140,
   LAYER_COMBO: [8,16,24,32], // combo at which layers 2..5 unlock
 };
+const NOTE_BASE=250; // base points per note (v2: 100 — rebalanced for 2D play, see QA3b)
 function bpmAt(t){ // t seconds into the track
   const p=clamp(t/PATTERN.TRACK_SECONDS,0,1);
   return PATTERN.BPM_START+(PATTERN.BPM_END-PATTERN.BPM_START)*p;
@@ -348,11 +349,14 @@ function resize(){
   cv.width=Math.round(W*DPR); cv.height=Math.round(H*DPR);
   ctx.setTransform(DPR,0,0,DPR,0,0);
   layout();
-  // Keep the orb on its logical lane: laneX moves with the viewport, but
-  // orbX/orbTX used to keep stale pixels, leaving the orb drawn a full
-  // lane off after a resize/rotation until the next lane move.
-  game.orbTX=laneX[game.lane];
-  game.orbX=game.orbTX;
+  // 2D: keep the orb on its nearest lane after a resize/rotation and
+  // clamp its Y into the new playfield; a stale position used to leave
+  // the orb drawn a full lane off (QA3 B4).
+  game.lane=nearestLane(game.orbX);
+  game.orbX=laneX[game.lane];
+  const b=orbBounds();
+  game.orbY=clamp(game.orbY||orbY,b.minY,b.maxY);
+  game.vx=0; game.vy=0;
   game.trail.length=0;
 }
 let laneX=[0,0,0], laneGap=0, orbY=0, rowH=0;
@@ -369,10 +373,16 @@ const DEMO = params.has('demo');
 const game={
   state:'title', // title | playing | paused | over | win
   seed:SEED,
-  track:null, rows:[], // live rows {cells, y, resolved, passed}
+  track:null, rows:[], // live rows {cells, y, resolved, nearChecked}
   beatIndex:0, beatTime:0, // next beat to spawn (game clock seconds)
   time:0, // game clock seconds since run start
-  lane:1, orbX:0, orbTX:0, lastSwitch:-9,
+  lane:1, // nearest lane to orbX (derived; kept for HUD/logic compat)
+  orbX:0, orbY:0, // continuous 2D orb position (px)
+  vx:0, vy:0, // orb velocity (px/s), spring-interpolated toward target
+  aiVX:0, aiVY:0, // demo-AI target velocity
+  dragTX:null, dragTY:null, dragging:false, // pointer-drag target
+  lastSwitch:-9, lastMove:-9, // last lane change / last fast movement (game time)
+  grazeFlash:0, // shield/flash timer after a near-miss graze
   score:0, combo:0, bestCombo:0, mult:1,
   layers:1, maxLayers:1, notes:0, near:0, hits:0,
   invulnUntil:0, shake:0, zoom:1, zoomT:1, kickPulse:0,
@@ -383,6 +393,15 @@ const game={
   startAt:0, lastFrame:0,
   reduceMotion:store.get('echoline_reduce_motion',false),
 };
+function nearestLane(x){
+  let best=0;
+  for(let l=1;l<3;l++) if(Math.abs(laneX[l]-x)<Math.abs(laneX[best]-x)) best=l;
+  return best;
+}
+function orbBounds(){ // playfield the orb may roam in (2D)
+  return { minX: laneX[0]-laneGap*0.45, maxX: laneX[2]+laneGap*0.45,
+           minY: H*0.45, maxY: H*0.92 };
+}
 const LAYER_NAMES=['KICK','BASS','HAT','ARP','LEAD'];
 const LAYER_COLORS=['#00f0ff','#39ff88','#ffe600','#8b5cff','#ff2bd6'];
 const CHORDS=[ // Am F C G roots (Hz) — one bar each
@@ -394,8 +413,11 @@ const LEAD_MOTIF=[440,523.25,659.25,523.25,587.33,659.25,784,659.25];
 function newRun(){
   game.track=generateTrack(game.seed, 0);
   game.rows=[]; game.beatIndex=0; game.beatTime=0; game.time=0;
-  game.lane=1; game.orbX=laneX[1]; game.orbTX=laneX[1];
-  game.lastSwitch=-9; // reset: a stale value from the previous run would
+  game.lane=1; game.orbX=laneX[1]; game.orbY=orbY;
+  game.vx=0; game.vy=0; game.aiVX=0; game.aiVY=0;
+  game.dragTX=null; game.dragTY=null; game.dragging=false;
+  game.grazeFlash=0;
+  game.lastSwitch=-9; game.lastMove=-9; // reset: a stale value from the previous run would
   // leave the near-miss window (time-lastSwitch<0.4) open for the whole
   // new run and award free near-misses without any dodge.
   game.score=0; game.combo=0; game.bestCombo=0; game.mult=1;
@@ -456,40 +478,45 @@ function scheduleMusic(){
 }
 
 // ---------- input ----------
-function moveLane(dir){
-  if(game.state!=='playing') return;
-  const nl=clamp(game.lane+dir,0,2);
-  if(nl===game.lane) return;
-  game.lane=nl; game.orbTX=laneX[nl];
-  game.lastSwitch=game.time;
-  AudioEngine.swipe();
-}
+// Full 2D movement: hold Arrow Keys / WASD to steer the orb in X and Y,
+// or drag with mouse / touch — the orb springs toward the pointer.
+// (v2 was lane-step only: ArrowLeft/Right moved one lane at a time.)
+const keys=new Set();
+const MOVE_KEYS=['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','a','A','d','D','w','W','s','S'];
 window.addEventListener('keydown',e=>{
-  if(e.repeat) return;
   const k=e.key;
-  if(k==='ArrowLeft'||k==='a'||k==='A') moveLane(-1);
-  else if(k==='ArrowRight'||k==='d'||k==='D') moveLane(1);
-  else if(k==='p'||k==='P'||k==='Escape') togglePause();
+  if(MOVE_KEYS.includes(k)){ keys.add(k); e.preventDefault(); return; }
+  if(e.repeat) return;
+  if(k==='p'||k==='P'||k==='Escape') togglePause();
   else if(k==='m'||k==='M') toggleMute();
   else if(k==='Enter'||k===' '){
     if(game.state==='title') startGame();
     else if(game.state==='over'||game.state==='win') startGame();
   }
   else if(k==='r'||k==='R'){ if(game.state==='over'||game.state==='win') startGame(); }
-  if(k==='ArrowLeft'||k==='ArrowRight'||k===' ') e.preventDefault();
+  if(k===' ') e.preventDefault();
 });
-let touchStartX=0, touchStartY=0;
-cv.addEventListener('touchstart',e=>{
+window.addEventListener('keyup',e=>{ keys.delete(e.key); });
+window.addEventListener('blur',()=>{ keys.clear(); });
+function pointerPos(e){
+  const r=cv.getBoundingClientRect();
+  return {x:e.clientX-r.left, y:e.clientY-r.top};
+}
+cv.addEventListener('pointerdown',e=>{
+  if(game.state!=='playing') return;
   e.preventDefault();
-  const t=e.changedTouches[0];
-  touchStartX=t.clientX; touchStartY=t.clientY;
-  if(game.state==='playing'){
-    if(t.clientX<W/2) moveLane(-1); else moveLane(1);
-  }
-},{passive:false});
-cv.addEventListener('mousedown',e=>{
-  if(game.state==='playing'){ if(e.clientX<W/2) moveLane(-1); else moveLane(1); }
+  const p=pointerPos(e);
+  game.dragging=true; game.dragTX=p.x; game.dragTY=p.y;
+  if(cv.setPointerCapture) cv.setPointerCapture(e.pointerId);
 });
+cv.addEventListener('pointermove',e=>{
+  if(!game.dragging || game.state!=='playing') return;
+  const p=pointerPos(e);
+  game.dragTX=p.x; game.dragTY=p.y;
+});
+function endDrag(){ game.dragging=false; game.dragTX=null; game.dragTY=null; }
+cv.addEventListener('pointerup',endDrag);
+cv.addEventListener('pointercancel',endDrag);
 $('btnMute').addEventListener('click',toggleMute);
 $('btnPause').addEventListener('click',togglePause);
 $('btnPlay').addEventListener('click',startGame);
@@ -534,7 +561,7 @@ function startGame(){
   $('results').classList.add('hidden');
   $('paused').classList.add('hidden');
   $('hud').classList.remove('hidden');
-  showHint('⬅️ ➡️ &nbsp;SWITCH LANE — GRAB ◆ &nbsp;DODGE ⬛', 2600);
+  showHint('⬅️ ➡️ ⬆️ ⬇️ &nbsp;MOVE IN 2D — GRAB ◆ &nbsp;DODGE ⬛', 2600);
   showToast('GO!', 700);
   startMusic();
   game.lastFrame=performance.now();
@@ -562,10 +589,10 @@ function endRun(won){
   if(won) AudioEngine.win();
   if(DEMO){ setTimeout(()=>{ if(game.state==='over'||game.state==='win') startGame(); },1200); }
 }
-function rankFor(s){
-  if(s>=25000) return 'S';
-  if(s>=15000) return 'A';
-  if(s>=8000) return 'B';
+function rankFor(s){ // calibrated on the ?demo=1 full run (QA3b: 188,250)
+  if(s>=100000) return 'S';
+  if(s>=60000) return 'A';
+  if(s>=30000) return 'B';
   return 'C';
 }
 function encoreStart(){
@@ -633,7 +660,7 @@ function spawnRowForBeat(i){
       for(let l=0;l<3;l++) if(cells[l]===0 && rng()<0.5) cells[l]=2;
     }
   }
-  game.rows.push({cells, y:-rowH*1.2, resolved:false});
+  game.rows.push({cells, y:-rowH*1.2, resolved:false, nearChecked:false});
 }
 function update(dt){
   if(game.state!=='playing') return;
@@ -667,19 +694,18 @@ function update(dt){
     encoreStart();
   }
 
-  // orb tween + trail
-  game.orbX=lerp(game.orbX,game.orbTX,Math.min(1,dt*14));
-  game.trail.push({x:game.orbX,y:orbY});
-  if(game.trail.length>14) game.trail.shift();
+  // --- 2D steering (demo AI, pointer drag, or held keys) ---
+  steer(dt);
+  // orb trail (2D points)
+  game.trail.push({x:game.orbX,y:game.orbY});
+  if(game.trail.length>16) game.trail.shift();
+  if(game.grazeFlash>0) game.grazeFlash=Math.max(0,game.grazeFlash-dt);
 
-  // rows move + resolve
+  // rows move + continuous cell checks (proximity, not lane-at-a-line)
   for(let i=game.rows.length-1;i>=0;i--){
     const row=game.rows[i];
     row.y+=speed*dt;
-    if(!row.resolved && row.y>=orbY){
-      row.resolved=true;
-      resolveRow(row);
-    }
+    if(game.state==='playing') checkRowCells(row);
     if(row.y>H+rowH*2) game.rows.splice(i,1);
   }
 
@@ -706,54 +732,125 @@ function update(dt){
   }
   updateHUD();
 }
-function resolveRow(row){
-  const lane=game.lane;
-  const cell=row.cells[lane];
-  if(cell===1){
-    // collision
-    if(game.time<game.invulnUntil) return;
-    game.hits++;
-    AudioEngine.crash();
-    burst(game.orbX,orbY,'#ff2bd6',26,1.4);
-    if(!game.reduceMotion) game.shake=1;
-    if(game.layers>1){
-      game.layers--;
-      game.combo=0; game.mult=1;
-      game.invulnUntil=game.time+1.0;
-      addFloat(game.orbX,orbY-60,'LAYER LOST','#ff2bd6');
-      showToast('HIT!',600);
-    }else{
-      endRun(false);
-    }
-    return;
+// ---------- 2D steering ----------
+function steer(dt){
+  let tvx=0, tvy=0; // target velocity
+  if(DEMO){
+    demoPilot();
+    tvx=game.aiVX; tvy=game.aiVY;
+  }else if(game.dragging && game.dragTX!==null){
+    tvx=clamp((game.dragTX-game.orbX)*10,-720,720);
+    tvy=clamp((game.dragTY-game.orbY)*10,-720,720);
+  }else{
+    let dx=0, dy=0;
+    if(keys.has('ArrowLeft')||keys.has('a')||keys.has('A')) dx-=1;
+    if(keys.has('ArrowRight')||keys.has('d')||keys.has('D')) dx+=1;
+    if(keys.has('ArrowUp')||keys.has('w')||keys.has('W')) dy-=1;
+    if(keys.has('ArrowDown')||keys.has('s')||keys.has('S')) dy+=1;
+    if(dx||dy){ const m=Math.hypot(dx,dy); tvx=dx/m*560; tvy=dy/m*560; }
   }
-  if(cell===2){
-    game.notes++;
-    game.combo++;
+  // spring-interpolated velocity: the orb eases toward the target velocity
+  const k=Math.min(1,dt*10);
+  game.vx=lerp(game.vx,tvx,k);
+  game.vy=lerp(game.vy,tvy,k);
+  game.orbX+=game.vx*dt;
+  game.orbY+=game.vy*dt;
+  // clamp into the playfield
+  const b=orbBounds();
+  if(game.orbX<b.minX){game.orbX=b.minX;game.vx=0;}
+  if(game.orbX>b.maxX){game.orbX=b.maxX;game.vx=0;}
+  if(game.orbY<b.minY){game.orbY=b.minY;game.vy=0;}
+  if(game.orbY>b.maxY){game.orbY=b.maxY;game.vy=0;}
+  // derived lane (nearest) + lastSwitch on lane change
+  const nl=nearestLane(game.orbX);
+  if(nl!==game.lane){ game.lane=nl; game.lastSwitch=game.time; }
+  // fast movement counts as "dodging" (near-miss legitimacy window)
+  if(Math.hypot(game.vx,game.vy)>140) game.lastMove=game.time;
+}
+
+// ---------- continuous cell checks (2D proximity, not lane-at-a-line) ----------
+function checkRowCells(row){
+  if(game.state!=='playing') return;
+  const halfW=laneGap*0.32, halfH=rowH*0.42;
+  for(let l=0;l<3;l++){
+    const cell=row.cells[l];
+    if(cell===0) continue;
+    const cx=laneX[l], cy=row.y;
+    const dx=Math.abs(game.orbX-cx), dy=Math.abs(game.orbY-cy);
+    if(cell===1){
+      // obstacle: forgiving hitbox, ignored while invulnerable
+      if(game.time>=game.invulnUntil && dx<halfW-4 && dy<halfH-4){
+        row.cells[l]=0; // consume: no double-hit from the same block
+        onHit();
+        if(game.state!=='playing') return;
+      }
+    }else if(cell===2){
+      // note: generous pickup radius so 2D weaving collects cleanly
+      if(dx<halfW+16 && dy<halfH+16){
+        row.cells[l]=0;
+        onCollect();
+      }
+    }
+  }
+  // near-miss: evaluated once, when the row has passed the orb
+  if(!row.nearChecked && row.y>game.orbY+rowH*0.6){
+    row.nearChecked=true;
+    row.resolved=true;
+    checkNearMiss(row);
+  }
+}
+function onHit(){
+  game.hits++;
+  AudioEngine.crash();
+  burst(game.orbX,game.orbY,'#ff2bd6',26,1.4);
+  if(!game.reduceMotion) game.shake=1;
+  if(game.layers>1){
+    game.layers--;
+    game.combo=0; game.mult=1;
+    game.invulnUntil=game.time+1.0;
+    addFloat(game.orbX,game.orbY-60,'LAYER LOST','#ff2bd6');
+    showToast('HIT!',600);
+  }else{
+    endRun(false);
+  }
+}
+function onCollect(){
+  game.notes++;
+  game.combo++;
+  game.bestCombo=Math.max(game.bestCombo,game.combo);
+  game.mult=1+Math.floor(game.combo/8);
+  if(game.mult>5) game.mult=5;
+  const pts=NOTE_BASE*game.mult;
+  game.score+=pts;
+  AudioEngine.pickup(game.combo); // synth chime, pitch rises with combo
+  burst(game.orbX,game.orbY-10,'#00f0ff',14,1); // bright cyan particle burst
+  addFloat(game.orbX,game.orbY-60,'+'+pts,'#00f0ff');
+  checkLayerUp();
+}
+function checkNearMiss(row){
+  if(game.state!=='playing') return;
+  const halfW=laneGap*0.32;
+  let grazed=false;
+  for(let l=0;l<3;l++){
+    if(row.cells[l]!==1) continue;
+    const edge=Math.abs(game.orbX-laneX[l])-halfW; // orb distance to block edge
+    if(edge>=0 && edge<80 && Math.abs(game.orbY-row.y)<rowH*1.5){ grazed=true; break; }
+  }
+  // only a real dodge counts: the orb must have moved fast recently,
+  // so parking next to a block lane cannot farm near-misses (QA3 B1).
+  if(grazed && (game.time-game.lastMove)<0.5){
+    game.near++;
+    game.combo+=2;
     game.bestCombo=Math.max(game.bestCombo,game.combo);
     game.mult=1+Math.floor(game.combo/8);
     if(game.mult>5) game.mult=5;
-    game.score+=100*game.mult;
-    AudioEngine.pickup(game.combo);
-    burst(game.orbX,orbY-10,'#00f0ff',10,0.8);
+    const pts=150*game.mult;
+    game.score+=pts;
+    AudioEngine.nearMiss();
+    addFloat(game.orbX,game.orbY-60,'NEAR MISS +'+pts,'#ffe600');
+    showToast('NEAR MISS',500);
+    game.grazeFlash=0.45; // shield/flash ring on the graze
     checkLayerUp();
-    return;
-  }
-  // near-miss: obstacle in adjacent lane + late dodge
-  for(let l=0;l<3;l++){
-    if(row.cells[l]===1 && Math.abs(l-lane)===1 && (game.time-game.lastSwitch)<0.4){
-      game.near++;
-      game.combo+=2;
-      game.bestCombo=Math.max(game.bestCombo,game.combo);
-      game.mult=1+Math.floor(game.combo/8);
-      if(game.mult>5) game.mult=5;
-      game.score+=150*game.mult;
-      AudioEngine.nearMiss();
-      addFloat(game.orbX,orbY-60,'NEAR MISS +'+(150*game.mult),'#ffe600');
-      showToast('NEAR MISS',500);
-      checkLayerUp();
-      break;
-    }
   }
 }
 function checkLayerUp(){
@@ -762,9 +859,9 @@ function checkLayerUp(){
     game.layers++;
     game.maxLayers=Math.max(game.maxLayers,game.layers);
     AudioEngine.layerUp();
-    addFloat(game.orbX,orbY-90,'LAYER UP — '+LAYER_NAMES[game.layers-1],LAYER_COLORS[game.layers-1]);
+    addFloat(game.orbX,game.orbY-90,'LAYER UP — '+LAYER_NAMES[game.layers-1],LAYER_COLORS[game.layers-1]);
     showToast('LAYER UP',700);
-    burst(game.orbX,orbY,'#39ff88',18,1);
+    burst(game.orbX,game.orbY,'#39ff88',18,1);
   }
 }
 
@@ -850,22 +947,37 @@ function draw(){
     }
   }
 
-  // orb trail
+  // orb trail (2D points)
   for(let i=0;i<game.trail.length;i++){
     const t=game.trail[i];
     const a=(i/game.trail.length)*0.35;
     ctx.globalAlpha=a;
-    ctx.drawImage(glowSprites.cyan,t.x-30,orbY-30,60,60);
+    ctx.drawImage(glowSprites.cyan,t.x-30,t.y-30,60,60);
   }
   ctx.globalAlpha=1;
-  // orb
+  // orb — squash & stretch along velocity, graze shield ring on flash
   const invuln=game.time<game.invulnUntil && Math.floor(game.time*12)%2===0;
   if(!invuln){
-    ctx.drawImage(glowSprites.white,game.orbX-52,orbY-52,104,104);
-    ctx.beginPath(); ctx.arc(game.orbX,orbY,17,0,Math.PI*2);
+    const spd=Math.hypot(game.vx,game.vy);
+    const stretch=1+Math.min(0.30,spd/2400);
+    const ang=spd>40?Math.atan2(game.vy,game.vx):0;
+    ctx.save();
+    ctx.translate(game.orbX,game.orbY);
+    if(spd>40) ctx.rotate(ang);
+    ctx.scale(stretch,1/stretch);
+    ctx.drawImage(glowSprites.white,-52,-52,104,104);
+    ctx.beginPath(); ctx.arc(0,0,17,0,Math.PI*2);
     ctx.fillStyle='#eaf6ff'; ctx.fill();
-    ctx.beginPath(); ctx.arc(game.orbX,orbY,11,0,Math.PI*2);
+    ctx.beginPath(); ctx.arc(0,0,11,0,Math.PI*2);
     ctx.fillStyle='#00f0ff'; ctx.fill();
+    ctx.restore();
+    if(game.grazeFlash>0){
+      const g=game.grazeFlash/0.45;
+      ctx.globalAlpha=g*0.9;
+      ctx.strokeStyle='#00f0ff'; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.arc(game.orbX,game.orbY,30+(1-g)*46,0,Math.PI*2); ctx.stroke();
+      ctx.globalAlpha=1;
+    }
   }
   // particles
   for(const p of game.particles){
@@ -903,27 +1015,87 @@ function frame(now){
   const dt=Math.min(0.05,(now-game.lastFrame)/1000||0.016);
   game.lastFrame=now;
   if(game.state==='playing'){
-    update(dt);
-    if(DEMO) demoPilot();
+    update(dt); // demo AI steering runs inside update() via steer()
   }
   draw();
   requestAnimationFrame(frame);
 }
 function demoPilot(){
-  // autopilot: move to a safe lane of the nearest threatening row
-  if(game.state!=='playing') return;
+  // 2D autopilot: seek notes, dodge bars, skim for near-misses.
+  // Sets game.aiVX/aiVY (target velocity); steer() spring-lerps the
+  // real velocity toward it. Runs every frame while ?demo=1.
+  if(game.state!=='playing'){ game.aiVX=0; game.aiVY=0; return; }
+  const halfW=laneGap*0.32;
+  let threat=null, threatD=1e9;
+  let note=null, noteD=1e9;
   for(const row of game.rows){
-    if(row.y<orbY-150 || row.y>orbY+10) continue;
-    if(row.cells[game.lane]===1){
-      const safe=[0,1,2].filter(l=>row.cells[l]!==1);
-      if(safe.length){
-        let best=safe[0];
-        for(const s of safe) if(Math.abs(s-game.lane)<Math.abs(best-game.lane)) best=s;
-        if(best!==game.lane) moveLane(best>game.lane?1:-1);
+    const d=game.orbY-row.y; // >0: row above the orb, approaching
+    if(d<-40||d>520) continue;
+    for(let l=0;l<3;l++){
+      // wide threat band: start dodging well before the block is on top
+      // of the orb (a narrow band let note-chases steer into blocks
+      // too late to clear them — QA3b T2b, 2 hits in 100 s).
+      if(row.cells[l]===1 && Math.abs(game.orbX-laneX[l])<halfW+70){
+        if(d<threatD){ threatD=d; threat=row; }
+      }
+      if(row.cells[l]===2){
+        const dd=d+Math.abs(game.orbX-laneX[l])*0.5;
+        if(dd<noteD){ noteD=dd; note={x:laneX[l],y:row.y,row,d}; }
       }
     }
-    break;
   }
+  let tvx=0, tvy=0;
+  if(threat){
+    // dodge: pick the safe lane that stays safe. Score each safe lane of
+    // the threat row by distance, penalising lanes blocked in the next
+    // two rows — a myopic "nearest safe lane" pick used to zigzag the
+    // orb into a wall when the safe lane flipped sides (QA3b T2b).
+    const upcoming=game.rows
+      .filter(r=>{ const d=game.orbY-r.y; return d>=threatD && d<threatD+600; })
+      .sort((a,b)=>(game.orbY-a.y)-(game.orbY-b.y));
+    const safe=[0,1,2].filter(l=>threat.cells[l]!==1);
+    let best=safe[0], bestScore=1e9;
+    for(const s of safe){
+      let sc=Math.abs(laneX[s]-game.orbX);
+      upcoming.slice(1,3).forEach((r,i)=>{ if(r.cells[s]===1) sc+=(i===0?400:200); });
+      if(threat.cells[s]===2) sc-=40; // collect while dodging
+      if(sc<bestScore){ bestScore=sc; best=s; }
+    }
+    tvx=(laneX[best]-game.orbX)*7;
+    tvy=(orbY-game.orbY)*2;
+    // threat almost on top of us: dive down to buy time for the sidestep
+    if(threatD<200) tvy=Math.max(tvy,280);
+  }else if(note){
+    // only chase a note if the whole travel path to it is clear: no
+    // obstacle in any nearer row — nor in the note's own row on the
+    // approach side — may overlap the x-interval the orb will cross
+    // on its way to the note (else the chase steers into a block that
+    // the nearer row drops on the orb — QA3b T2b).
+    let safePath=true;
+    const lo=Math.min(game.orbX,note.x)-40, hi=Math.max(game.orbX,note.x)+40;
+    for(const row of game.rows){
+      const d=game.orbY-row.y;
+      if(d<0||d>note.d) continue;
+      for(let l=0;l<3;l++){
+        if(row.cells[l]===1 && laneX[l]+halfW>lo && laneX[l]-halfW<hi){ safePath=false; break; }
+      }
+      if(!safePath) break;
+    }
+    if(safePath){
+      tvx=(note.x-game.orbX)*7;
+      tvy=(note.y-game.orbY)*7; // rise to intercept the row early
+    }else{
+      tvx=(laneX[1]-game.orbX)*2;
+      tvy=(orbY-game.orbY)*2;
+    }
+  }else{
+    // idle: drift back to the home line, centre lane
+    tvx=(laneX[1]-game.orbX)*2;
+    tvy=(orbY-game.orbY)*2;
+  }
+  const sp=Math.hypot(tvx,tvy), MAX=720;
+  if(sp>MAX){ tvx*=MAX/sp; tvy*=MAX/sp; }
+  game.aiVX=tvx; game.aiVY=tvy;
 }
 
 // ---------- result card (shareable) ----------
@@ -1003,7 +1175,7 @@ function boot(){
   $('bestMeta').innerHTML=(best>0?'DAILY BEST <b>'+best.toLocaleString('en-US')+'</b> &nbsp;·&nbsp; ':'')+
     (overall>0?'ALL-TIME BEST <b>'+overall.toLocaleString('en-US')+'</b>':'NO BEST SCORE YET — BE THE FIRST');
   if(store.get('echoline_muted',false)){ AudioEngine.muted=true; $('btnMute').textContent='🔇'; }
-  game.orbX=laneX[1]; game.orbTX=laneX[1];
+  game.orbX=laneX[1]; game.orbY=orbY;
   game.lastFrame=performance.now();
   requestAnimationFrame(frame);
   if(DEMO){
