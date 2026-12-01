@@ -12,6 +12,7 @@
 //   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { copyFileSync, mkdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
@@ -24,3 +25,27 @@ try {
   console.error(`POST.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
   process.exit(1);
 }
+
+// Agent-written verification: read back the copied POST.json from the output
+// directory and confirm its url is a real X status link before the gate reads it.
+const copiedPostPath = join(OUTPUT_DIR, 'POST.json');
+let copiedPostText: string;
+try {
+  copiedPostText = readFileSync(copiedPostPath, 'utf8');
+} catch (err) {
+  console.error(`Copied POST.json could not be read from ${copiedPostPath}: ${(err as Error).message}`);
+  process.exit(1);
+}
+let copiedPost: unknown;
+try {
+  copiedPost = JSON.parse(copiedPostText);
+} catch (err) {
+  console.error(`Copied POST.json is not valid JSON: ${(err as Error).message}`);
+  process.exit(1);
+}
+const postUrl = (copiedPost as { url?: unknown }).url;
+if (typeof postUrl !== 'string' || !/^https:\/\/x\.com\/[^/]+\/status\/\d+$/.test(postUrl)) {
+  console.error(`Copied POST.json has no valid X status url: ${String(postUrl)}`);
+  process.exit(1);
+}
+console.log(`Verified post url: ${postUrl}`);
